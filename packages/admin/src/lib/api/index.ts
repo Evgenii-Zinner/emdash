@@ -143,11 +143,20 @@ export {
 
 // Settings
 export {
+	PLATFORM_URL_DOMAINS,
+	validateProfileLinkValue,
+	type SiteIdentity,
+	type ProfileLink,
+	type PostalAddress,
+	type OrganizationIdentifier,
+	type OrganizationPolicies,
 	type SiteSettings,
+	type SocialLink,
 	type SiteSettingsUpdate,
 	type SiteDomain,
 	fetchSettings,
 	updateSettings,
+	updateCurrentUserProfileLinks,
 	fetchSiteDomain,
 	changeSiteDomain,
 	createSignInHandover,
