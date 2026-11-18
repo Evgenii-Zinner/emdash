@@ -1136,10 +1136,21 @@ class PrincipalReader implements KindReader<"principal"> {
 		for (const batch of chunks([...new Set(ids)], SQL_BATCH_SIZE)) {
 			const rows = await this.#db
 				.selectFrom("users")
-				.select(["id", "name", "email"])
+				.select(["id", "name", "email", "profile_links"])
 				.where("id", "in", batch)
 				.execute();
 			for (const row of rows) {
+				let profileLinks: RecordOfKind<"principal">["profileLinks"];
+				if (row.profile_links) {
+					try {
+						const parsed: unknown = JSON.parse(row.profile_links);
+						if (Array.isArray(parsed) && parsed.length > 0) {
+							profileLinks = parsed as RecordOfKind<"principal">["profileLinks"];
+						}
+					} catch {
+						// Ignore malformed JSON on read
+					}
+				}
 				result.set(
 					row.id,
 					toRecord("principal", {
@@ -1147,6 +1158,7 @@ class PrincipalReader implements KindReader<"principal"> {
 						id: row.id,
 						displayName: row.name || row.email,
 						email: row.email,
+						...(profileLinks ? { profileLinks } : {}),
 					}),
 				);
 			}
