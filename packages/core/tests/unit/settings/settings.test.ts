@@ -77,6 +77,204 @@ describe("Site Settings", () => {
 			expect(settings.social?.github).toBe("user");
 		});
 
+		it("should store socialLinks and synchronize backward-compatible social map", async () => {
+			await setSiteSettings(
+				{
+					socialLinks: [
+						{
+							id: "mastodon",
+							platform: "mastodon",
+							label: "Mastodon",
+							url: "https://mastodon.social/@alice",
+							relMe: true,
+						},
+						{
+							id: "github",
+							platform: "github",
+							label: "GitHub",
+							url: "https://github.com/alice",
+							relMe: true,
+						},
+					],
+				},
+				db,
+			);
+
+			const settings = await getSiteSettingsWithDb(db);
+			expect(settings.socialLinks).toHaveLength(2);
+			expect(settings.socialLinks?.[0]?.platform).toBe("mastodon");
+			expect(settings.socialLinks?.[0]?.relMe).toBe(true);
+			// Backward-compatible social map synthesized (Option A extracts username for known platforms)
+			expect(settings.social?.github).toBe("alice");
+
+			// Stored in options table
+			const linksRow = await db
+				.selectFrom("options")
+				.where("name", "=", "site:socialLinks")
+				.select("value")
+				.executeTakeFirst();
+			expect(JSON.parse(linksRow?.value || "[]")).toHaveLength(2);
+
+			const socialRow = await db
+				.selectFrom("options")
+				.where("name", "=", "site:social")
+				.select("value")
+				.executeTakeFirst();
+			expect(JSON.parse(socialRow?.value || "{}")).toEqual({
+				github: "alice",
+			});
+		});
+
+		it("should propagate admin updates and deletions to settings.social", async () => {
+			// Initially have twitter and github
+			await setSiteSettings(
+				{
+					socialLinks: [
+						{
+							id: "link-tw",
+							platform: "twitter",
+							label: "Twitter",
+							url: "https://x.com/alice",
+							relMe: true,
+						},
+						{
+							id: "link-gh",
+							platform: "github",
+							label: "GitHub",
+							url: "https://github.com/alice",
+							relMe: true,
+						},
+					],
+				},
+				db,
+			);
+
+			let settings = await getSiteSettingsWithDb(db);
+			expect(settings.social?.twitter).toBe("@alice");
+			expect(settings.social?.github).toBe("alice");
+
+			// Delete twitter and update github to bob
+			await setSiteSettings(
+				{
+					socialLinks: [
+						{
+							id: "link-gh",
+							platform: "github",
+							label: "GitHub",
+							url: "https://github.com/bob",
+							relMe: true,
+						},
+					],
+				},
+				db,
+			);
+
+			settings = await getSiteSettingsWithDb(db);
+			expect(settings.social?.github).toBe("bob");
+			expect(settings.social?.twitter).toBeUndefined();
+		});
+
+		it("should non-destructively merge legacy social patches without wiping custom links", async () => {
+			// Save custom link with relMe: false, plus an account
+			await setSiteSettings(
+				{
+					socialLinks: [
+						{
+							id: "my-blog",
+							label: "Мой блог",
+							url: "https://blog.example.com",
+							relMe: false,
+						},
+						{
+							id: "gh-work",
+							platform: "github",
+							label: "GitHub Work",
+							url: "https://github.com/alice-work",
+							relMe: true,
+						},
+					],
+				},
+				db,
+			);
+
+			// Patch legacy social map (e.g. from older MCP tool or script)
+			await setSiteSettings(
+				{
+					social: {
+						twitter: "@alice",
+					},
+				},
+				db,
+			);
+
+			const settings = await getSiteSettingsWithDb(db);
+			expect(settings.socialLinks).toHaveLength(3);
+
+			// "Мой блог" was NOT lost
+			const blog = settings.socialLinks?.find((l) => l.label === "Мой блог");
+			expect(blog).toBeDefined();
+			expect(blog?.url).toBe("https://blog.example.com");
+			expect(blog?.relMe).toBe(false);
+
+			// "GitHub Work" was NOT lost
+			const gh = settings.socialLinks?.find((l) => l.platform === "github");
+			expect(gh?.url).toBe("https://github.com/alice-work");
+			expect(gh?.relMe).toBe(true);
+
+			// Twitter was added with relMe: false and handle converted to URL
+			const tw = settings.socialLinks?.find((l) => l.platform === "twitter");
+			expect(tw?.url).toBe("https://x.com/alice");
+			expect(tw?.relMe).toBe(false);
+		});
+
+		it("should synthesize socialLinks when only legacy social map is updated", async () => {
+			await setSiteSettings(
+				{
+					social: {
+						twitter: "@alice",
+						github: "alice",
+					},
+				},
+				db,
+			);
+
+			const settings = await getSiteSettingsWithDb(db);
+			expect(settings.social?.twitter).toBe("@alice");
+			expect(settings.social?.github).toBe("alice");
+			expect(settings.socialLinks).toEqual([
+				{
+					id: "legacy-twitter",
+					platform: "twitter",
+					label: "X (Twitter)",
+					url: "https://x.com/alice",
+					relMe: false,
+				},
+				{
+					id: "legacy-github",
+					platform: "github",
+					label: "GitHub",
+					url: "https://github.com/alice",
+					relMe: false,
+				},
+			]);
+		});
+
+		it("should fall back to legacy social in getSiteSettingWithDb when socialLinks is queried", async () => {
+			const options = new OptionsRepository(db);
+			await options.set("site:social", { github: "bob" });
+
+			const socialLinks = await getSiteSettingWithDb("socialLinks", db);
+			expect(socialLinks).toEqual([
+				{
+					id: "legacy-github",
+					platform: "github",
+					label: "GitHub",
+					url: "https://github.com/bob",
+					relMe: false,
+				},
+			]);
+		});
+
 		it("should store logo with mediaId", async () => {
 			await setSiteSettings(
 				{
@@ -1014,5 +1212,32 @@ describe("Site settings public media URLs", () => {
 		const withoutResolver = await runWithContext({ editMode: false, db }, () => getSiteSettings());
 
 		expect(withoutResolver.logo?.url).toBe(`/_emdash/api/media/file/${logoKey}`);
+	});
+
+	it("resolves identity.logo and rewrites its storage public URL", async () => {
+		const repo = new MediaRepository(db);
+		const identityLogo = await repo.create({
+			filename: "publisher-logo.png",
+			mimeType: "image/png",
+			storageKey: "01KTRTJ6ZZZZZZZZZZZZZZZZZZ.png",
+		});
+		await setSiteSettings(
+			{
+				identity: {
+					type: "Organization",
+					logo: { mediaId: identityLogo.id, alt: "Publisher" },
+					links: [],
+				},
+			},
+			db,
+		);
+
+		const settings = await runWithContext({ editMode: false, db, publicMediaUrl }, () =>
+			getSiteSettings(),
+		);
+		expect(settings.identity?.logo?.url).toBe(
+			"https://media.example.com/01KTRTJ6ZZZZZZZZZZZZZZZZZZ.png",
+		);
+		expect(settings.identity?.logo?.alt).toBe("Publisher");
 	});
 });

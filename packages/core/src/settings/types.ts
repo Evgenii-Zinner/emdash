@@ -1,8 +1,19 @@
-/**
- * Site Settings Types
- *
- * Global configuration for the site (title, logo, social links, etc.)
- */
+import type {
+	ProfileLink,
+	ProfileLinkInput,
+	SiteIdentity,
+	SiteIdentityInput,
+} from "../identity/types.js";
+
+export type {
+	ProfileLink,
+	ProfileLinkInput,
+	SiteIdentity,
+	SiteIdentityInput,
+	PostalAddress,
+	OrganizationIdentifier,
+	OrganizationPolicies,
+} from "../identity/types.js";
 
 /**
  * Media reference for logo/favicon/seo.defaultOgImage.
@@ -52,6 +63,24 @@ export interface SeoSettings {
 	bingVerification?: string;
 }
 
+/** Individual social link entry with optional identity verification (`rel="me"`) */
+export interface SocialLink {
+	id: string;
+	platform?: string;
+	label: string;
+	url: string;
+	relMe?: boolean;
+}
+
+/** Input shape for creating or updating a social link. `id` is optional on write. */
+export interface SocialLinkInput {
+	id?: string;
+	platform?: string;
+	label: string;
+	url: string;
+	relMe?: boolean;
+}
+
 /** Site settings schema */
 export interface SiteSettings {
 	// Identity
@@ -75,7 +104,22 @@ export interface SiteSettings {
 	dateFormat: string;
 	timezone: string;
 
-	// Social
+	// Identity & Social
+	/**
+	 * Canonical site identity and publisher entity configuration (Organization or Person).
+	 */
+	identity?: SiteIdentity;
+
+	/**
+	 * Canonical structured social links list with custom platforms, labels,
+	 * and `rel="me"` verification toggles. Synced with `identity.links`.
+	 */
+	socialLinks?: SocialLink[];
+
+	/**
+	 * Deprecated backwards-compatible map for themes accessing `social.twitter`, etc.
+	 * Automatically synthesized from `socialLinks` on read.
+	 */
 	social?: {
 		twitter?: string;
 		github?: string;
@@ -97,11 +141,13 @@ export interface SeoSettingsUpdate extends Omit<SeoSettings, "defaultOgImage"> {
 /** Site-settings write shape. `null` removes media references; omitted fields are unchanged. */
 export interface SiteSettingsUpdate extends Omit<
 	Partial<SiteSettings>,
-	"logo" | "favicon" | "seo"
+	"logo" | "favicon" | "seo" | "socialLinks" | "identity"
 > {
 	logo?: MediaReference | null;
 	favicon?: MediaReference | null;
 	seo?: SeoSettingsUpdate;
+	identity?: SiteIdentityInput | null;
+	socialLinks?: SocialLinkInput[] | null;
 }
 
 /** Keys that are valid site settings */

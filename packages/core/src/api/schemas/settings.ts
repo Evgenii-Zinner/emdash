@@ -1,5 +1,11 @@
 import { z } from "zod";
 
+import {
+	profileLinkInputSchema,
+	profileLinkResponseSchema,
+	siteIdentityInputSchema,
+	siteIdentityResponseSchema,
+} from "../../identity/schemas.js";
 import { httpUrl } from "./common.js";
 
 // ---------------------------------------------------------------------------
@@ -16,13 +22,35 @@ const mediaReferenceInput = z.object({
 	alt: z.string().optional(),
 });
 
-const socialSettings = z.object({
-	twitter: z.string().optional(),
-	github: z.string().optional(),
-	facebook: z.string().optional(),
-	instagram: z.string().optional(),
-	linkedin: z.string().optional(),
-	youtube: z.string().optional(),
+const socialSettings = z
+	.object({
+		twitter: z.string().optional(),
+		github: z.string().optional(),
+		facebook: z.string().optional(),
+		instagram: z.string().optional(),
+		linkedin: z.string().optional(),
+		youtube: z.string().optional(),
+	})
+	.catchall(z.string().optional());
+
+export const socialLinkInput = z.object({
+	id: z.string().max(64).optional(),
+	platform: z
+		.string()
+		.max(32)
+		.regex(/^[a-z0-9_-]+$/)
+		.optional(),
+	label: z.string().min(1).max(100),
+	url: httpUrl.max(2048),
+	relMe: z.boolean().optional(),
+});
+
+export const socialLinkResponse = z.object({
+	id: z.string(),
+	platform: z.string().optional(),
+	label: z.string(),
+	url: z.string(),
+	relMe: z.boolean().optional(),
 });
 
 const seoSettingsInput = z.object({
@@ -45,7 +73,9 @@ export const settingsUpdateBody = z
 		postsPerPage: z.number().int().min(1).max(100).optional(),
 		dateFormat: z.string().optional(),
 		timezone: z.string().optional(),
+		identity: siteIdentityInputSchema.nullable().optional(),
 		social: socialSettings.optional(),
+		socialLinks: z.array(socialLinkInput).max(50).nullable().optional(),
 		seo: seoSettingsInput.optional(),
 	})
 	.meta({ id: "SettingsUpdateBody" });
@@ -93,7 +123,9 @@ export const siteSettingsSchema = z
 		postsPerPage: z.number().int().optional(),
 		dateFormat: z.string().optional(),
 		timezone: z.string().optional(),
+		identity: siteIdentityResponseSchema.optional(),
 		social: socialSettings.optional(),
+		socialLinks: z.array(socialLinkResponse).optional(),
 		seo: seoSettingsResponse.optional(),
 	})
 	.meta({ id: "SiteSettings" });

@@ -10,7 +10,6 @@ import type { Kysely } from "kysely";
 import { after } from "../after.js";
 import { siteSettingsTag } from "../cache/chrome-tags.js";
 import { resolvePluginEncryptionKeys } from "../config/secrets.js";
-import { MediaRepository } from "../database/repositories/media.js";
 import { OptionsRepository } from "../database/repositories/options.js";
 import { withTransaction } from "../database/transaction.js";
 import type { Database } from "../database/types.js";
@@ -31,6 +30,16 @@ import { isMissingTableError } from "../utils/db-errors.js";
 
 /** Object-cache namespace for site settings. */
 const SETTINGS_CACHE_NAMESPACE = "settings";
+import {
+	extractLegacyHandle,
+	getPlatform,
+	LEGACY_PLATFORM_KEYS,
+	resolveProfileUrl,
+	type ProfileLink,
+	type ProfileLinkInput,
+	type SiteIdentity,
+	type SiteIdentityInput,
+} from "../identity/index.js";
 import type { Storage } from "../storage/types.js";
 import {
 	createSingleFlightCache,
@@ -44,6 +53,7 @@ import type {
 	SiteSettings,
 	SiteSettingsUpdate,
 	SiteSettingKey,
+	SocialLink,
 } from "./types.js";
 import { normalizeSiteSettingsVersion } from "./version.js";
 
@@ -52,6 +62,243 @@ const SETTINGS_PREFIX = "site:";
 
 /** Settings stored as one object whose fields are updated individually. */
 const NESTED_SETTING_KEYS = new Set(["seo", "social"]);
+
+const HTTP_URL_RE = /^https?:\/\//i;
+const LEADING_AT_RE = /^@/;
+const YOUTUBE_CHANNEL_ID_RE = /^UC[\w-]{22}$/;
+
+const KNOWN_LEGACY_PLATFORMS = new Set<string>(LEGACY_PLATFORM_KEYS);
+
+const LEGACY_PLATFORM_LABELS: Record<string, string> = {
+	twitter: "X (Twitter)",
+	github: "GitHub",
+	facebook: "Facebook",
+	instagram: "Instagram",
+	linkedin: "LinkedIn",
+	youtube: "YouTube",
+};
+
+/**
+ * Normalizes an array of ProfileLinks.
+ * Enforces unique IDs, trims values, ignores forbidden URI schemes, and sets defaults.
+ */
+export function normalizeProfileLinks(links: unknown): ProfileLink[] {
+	if (!Array.isArray(links)) return [];
+	const seenIds = new Set<string>();
+	const normalized: ProfileLink[] = [];
+
+	for (const raw of links) {
+		if (!raw || typeof raw !== "object") continue;
+		const item = raw as Partial<ProfileLink>;
+		if (typeof item.value !== "string" || !item.value.trim()) continue;
+		const value = item.value.trim();
+		if (value.length > 2048) continue;
+		if (/^(javascript|data|vbscript|file):/i.test(value)) continue;
+
+		const platform =
+			typeof item.platform === "string" && item.platform.trim()
+				? item.platform.trim().toLowerCase()
+				: "custom";
+		const def = getPlatform(platform);
+		const label =
+			typeof item.label === "string" && item.label.trim()
+				? item.label.trim()
+				: (def?.displayName ??
+					(platform === "custom"
+						? "Custom Link"
+						: platform.charAt(0).toUpperCase() + platform.slice(1)));
+
+		const sameAs = item.sameAs === true;
+		const relMe = item.relMe === true;
+
+		let id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `link-${platform}`;
+		if (seenIds.has(id)) {
+			let counter = 1;
+			while (seenIds.has(`${id}-${counter}`)) {
+				counter++;
+			}
+			id = `${id}-${counter}`;
+		}
+		seenIds.add(id);
+
+		normalized.push({
+			id,
+			platform,
+			label,
+			value,
+			sameAs,
+			relMe,
+		});
+		if (normalized.length >= 50) break;
+	}
+	return normalized;
+}
+
+/**
+ * Converts a legacy site:social map into canonical ProfileLink array.
+ * Emits sameAs: true and relMe: false by default for legacy profiles.
+ */
+export function legacySocialToProfileLinks(
+	social: Record<string, unknown> | null | undefined,
+): ProfileLink[] {
+	if (!social || typeof social !== "object") return [];
+	const links: ProfileLink[] = [];
+	for (const [platform, raw] of Object.entries(social)) {
+		if (typeof raw !== "string" || !raw.trim()) continue;
+		const platformKey = platform.toLowerCase();
+		const def = getPlatform(platformKey);
+		links.push({
+			id: `legacy-${platformKey}`,
+			platform: platformKey,
+			label: def?.displayName ?? (LEGACY_PLATFORM_LABELS[platformKey] || platform),
+			value: raw.trim(),
+			sameAs: true,
+			relMe: false,
+		});
+	}
+	return links;
+}
+
+/**
+ * Extracts legacy site:social key-value map from ProfileLinks.
+ * Uses the first matching link for each of the 6 legacy platforms.
+ */
+export function profileLinksToLegacySocial(
+	links: ProfileLink[] | undefined,
+): Record<string, string | undefined> {
+	const result: Record<string, string | undefined> = {};
+	if (!links || !Array.isArray(links)) return result;
+	for (const link of links) {
+		const platform = link.platform?.toLowerCase();
+		if (
+			platform &&
+			KNOWN_LEGACY_PLATFORMS.has(platform) &&
+			link.value &&
+			result[platform] === undefined
+		) {
+			const handle = extractLegacyHandle(platform, link.value);
+			result[platform] = handle || link.value;
+		}
+	}
+	return result;
+}
+
+/**
+ * Non-destructively merges updates from a legacy site:social patch into ProfileLinks.
+ * Leaves custom links and switches untouched.
+ */
+export function mergeLegacySocialPatchIntoIdentityLinks(
+	existingLinks: ProfileLink[],
+	patch: Record<string, unknown>,
+): ProfileLink[] {
+	const links = [...existingLinks];
+
+	for (const [platform, rawValue] of Object.entries(patch)) {
+		const platformKey = platform.toLowerCase();
+		const existingIndex = links.findIndex((l) => l.platform?.toLowerCase() === platformKey);
+
+		if (rawValue === null || rawValue === "" || rawValue === undefined) {
+			if (existingIndex !== -1) {
+				links.splice(existingIndex, 1);
+			}
+			continue;
+		}
+
+		if (typeof rawValue !== "string" || !rawValue.trim()) continue;
+		const val = rawValue.trim();
+
+		if (existingIndex !== -1) {
+			const current = links[existingIndex]!;
+			links[existingIndex] = {
+				...current,
+				value: val,
+			};
+		} else {
+			const def = getPlatform(platformKey);
+			links.push({
+				id: `legacy-${platformKey}`,
+				platform: platformKey,
+				label: def?.displayName ?? (LEGACY_PLATFORM_LABELS[platformKey] || platformKey),
+				value: val,
+				sameAs: true,
+				relMe: false,
+			});
+		}
+	}
+
+	return normalizeProfileLinks(links);
+}
+
+// ---------------------------------------------------------------------------
+// Backwards compatibility helpers for SocialLink
+// ---------------------------------------------------------------------------
+
+function legacySocialValueToUrl(platform: string, value: string): string | null {
+	const raw = value.trim();
+	if (!raw) return null;
+	return resolveProfileUrl(platform, raw);
+}
+
+function urlToLegacySocialHandle(platform: string, url: string): string {
+	const extracted = extractLegacyHandle(platform, url);
+	return extracted || url.trim();
+}
+
+function profileLinksToSocialLinks(links: ProfileLink[]): SocialLink[] {
+	return links.map((l) => ({
+		id: l.id,
+		platform: l.platform,
+		label: l.label ?? l.platform,
+		url: resolveProfileUrl(l.platform, l.value) || l.value,
+		relMe: l.relMe,
+	}));
+}
+
+function socialLinksToProfileLinks(links: SocialLink[]): ProfileLink[] {
+	return links.map((l) => ({
+		id: l.id,
+		platform: l.platform ?? "custom",
+		label: l.label,
+		value: l.url,
+		sameAs: true,
+		relMe: l.relMe === true,
+	}));
+}
+
+function normalizeSocialLinks(links: unknown): SocialLink[] {
+	if (!Array.isArray(links)) return [];
+	const profileLinks: ProfileLink[] = links.map((l: any) => ({
+		id: l.id || "",
+		platform: l.platform || "custom",
+		label: l.label,
+		value: l.url || l.value || "",
+		sameAs: true,
+		relMe: l.relMe === true,
+	}));
+	return profileLinksToSocialLinks(normalizeProfileLinks(profileLinks));
+}
+
+function legacySocialToSocialLinks(
+	social: Record<string, unknown> | null | undefined,
+): SocialLink[] {
+	return profileLinksToSocialLinks(legacySocialToProfileLinks(social));
+}
+
+function socialLinksToLegacySocial(
+	links: SocialLink[] | undefined,
+): Record<string, string | undefined> {
+	if (!links) return {};
+	return profileLinksToLegacySocial(socialLinksToProfileLinks(links));
+}
+
+function mergeLegacySocialPatch(
+	existingLinks: SocialLink[],
+	patch: Record<string, unknown>,
+): SocialLink[] {
+	const pLinks = socialLinksToProfileLinks(existingLinks);
+	const merged = mergeLegacySocialPatchIntoIdentityLinks(pLinks, patch);
+	return profileLinksToSocialLinks(merged);
+}
 
 function isPluginSettingEnvelopeRecord(value: unknown): value is Record<string, unknown> {
 	return (
@@ -168,34 +415,48 @@ function isMediaReference(value: unknown): value is MediaReference {
  * which Chromium requires when the URL has no `.svg` extension) without
  * a second round-trip to the media table.
  */
+async function resolveMediaReferences(
+	refs: ReadonlyArray<MediaReference | undefined>,
+	db: Kysely<Database>,
+): Promise<Map<string, MediaReference>> {
+	const ids = [...new Set(refs.flatMap((ref) => (ref?.mediaId ? [ref.mediaId] : [])))];
+	const resolved = new Map<string, MediaReference>();
+	if (ids.length === 0) return resolved;
+
+	try {
+		const rows = await db.selectFrom("media").selectAll().where("id", "in", ids).execute();
+		for (const media of rows) {
+			resolved.set(media.id, {
+				mediaId: media.id,
+				url: `/_emdash/api/media/file/${media.storage_key}`,
+				contentType: media.mime_type,
+				...(media.width !== null ? { width: media.width } : {}),
+				...(media.height !== null ? { height: media.height } : {}),
+			});
+		}
+	} catch {
+		// If media table is unavailable or query fails, callers fall back to raw references.
+	}
+	return resolved;
+}
+
+function applyResolvedMediaReference(
+	mediaRef: MediaReference | undefined,
+	resolvedMap: ReadonlyMap<string, MediaReference>,
+): MediaReference | undefined {
+	if (!mediaRef?.mediaId) return mediaRef;
+	const hit = resolvedMap.get(mediaRef.mediaId);
+	return hit ? { ...mediaRef, ...hit } : mediaRef;
+}
+
 async function resolveMediaReference(
 	mediaRef: MediaReference | undefined,
 	db: Kysely<Database>,
 	_storage: Storage | null,
 ): Promise<MediaReference | undefined> {
-	if (!mediaRef?.mediaId) {
-		return mediaRef;
-	}
-
-	try {
-		const mediaRepo = new MediaRepository(db);
-		const media = await mediaRepo.findById(mediaRef.mediaId);
-
-		if (media) {
-			// Construct URL using the same pattern as API handlers
-			return {
-				...mediaRef,
-				url: `/_emdash/api/media/file/${media.storageKey}`,
-				contentType: media.mimeType,
-				...(media.width !== null ? { width: media.width } : {}),
-				...(media.height !== null ? { height: media.height } : {}),
-			};
-		}
-	} catch {
-		// If media not found or error, return the reference as-is
-	}
-
-	return mediaRef;
+	if (!mediaRef?.mediaId) return mediaRef;
+	const resolved = await resolveMediaReferences([mediaRef], db);
+	return applyResolvedMediaReference(mediaRef, resolved);
 }
 
 function withPublicMediaUrl(
@@ -221,6 +482,12 @@ function withPublicMediaUrls(settings: Partial<SiteSettings>): Partial<SiteSetti
 		resolved.seo = {
 			...settings.seo,
 			defaultOgImage: withPublicMediaUrl(settings.seo.defaultOgImage, resolve),
+		};
+	}
+	if (settings.identity?.logo) {
+		resolved.identity = {
+			...settings.identity,
+			logo: withPublicMediaUrl(settings.identity.logo, resolve),
 		};
 	}
 	return resolved;
@@ -284,6 +551,27 @@ export async function getSiteSettingWithDb<K extends SiteSettingKey>(
 ): Promise<SiteSettings[K] | undefined> {
 	const options = new OptionsRepository(db);
 	const value = await options.get<SiteSettings[K]>(`${SETTINGS_PREFIX}${key}`);
+
+	if (key === "social") {
+		const links = await options.get<SocialLink[]>(`${SETTINGS_PREFIX}socialLinks`);
+		if (links && Array.isArray(links)) {
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- synthesized fallback matches social map
+			return socialLinksToLegacySocial(normalizeSocialLinks(links)) as unknown as SiteSettings[K];
+		}
+	} else if (key === "socialLinks") {
+		if (value && Array.isArray(value)) {
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- normalized links
+			return normalizeSocialLinks(value) as unknown as SiteSettings[K];
+		}
+		const legacySocial = await options.get<Record<string, string | undefined>>(
+			`${SETTINGS_PREFIX}social`,
+		);
+		if (legacySocial) {
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- synthesized fallback matches SocialLink[]
+			return legacySocialToSocialLinks(legacySocial) as unknown as SiteSettings[K];
+		}
+		return undefined;
+	}
 
 	if (!value) {
 		return undefined;
@@ -453,23 +741,130 @@ async function loadSiteSettingsSnapshot(
 		settings[settingKey] = value.value;
 	}
 
-	const typedSettings = settings as Partial<SiteSettings>;
+	if (Object.keys(settings).length === 0) {
+		return { data: {}, version };
+	}
 
-	// Resolve media references
+	const typedSettings = settings as Partial<SiteSettings>;
+	const rawIdentity =
+		typedSettings.identity && typeof typedSettings.identity === "object"
+			? (typedSettings.identity as Partial<SiteIdentity>)
+			: undefined;
+
+	// Batch-resolve all media references in a single query.
+	const resolvedMedia = await resolveMediaReferences(
+		[
+			typedSettings.logo,
+			typedSettings.favicon,
+			typedSettings.seo?.defaultOgImage,
+			rawIdentity?.logo,
+		],
+		db,
+	);
+
 	if (typedSettings.logo) {
-		typedSettings.logo = await resolveMediaReference(typedSettings.logo, db, storage);
+		typedSettings.logo = applyResolvedMediaReference(typedSettings.logo, resolvedMedia);
 	}
 	if (typedSettings.favicon) {
-		typedSettings.favicon = await resolveMediaReference(typedSettings.favicon, db, storage);
+		typedSettings.favicon = applyResolvedMediaReference(typedSettings.favicon, resolvedMedia);
 	}
 	if (typedSettings.seo?.defaultOgImage) {
 		typedSettings.seo = {
 			...typedSettings.seo,
-			defaultOgImage: await resolveMediaReference(typedSettings.seo.defaultOgImage, db, storage),
+			defaultOgImage: applyResolvedMediaReference(typedSettings.seo.defaultOgImage, resolvedMedia),
 		};
 	}
 
+	// Normalization for identity, social and socialLinks:
+	// identity.links is the authoritative source of truth.
+	if (rawIdentity) {
+		const normalizedLinks = normalizeProfileLinks(rawIdentity.links);
+		typedSettings.identity = {
+			type: rawIdentity.type === "Person" ? "Person" : "Organization",
+			name: rawIdentity.name || typedSettings.title,
+			alternateName: rawIdentity.alternateName,
+			description: rawIdentity.description,
+			logo: rawIdentity.logo
+				? applyResolvedMediaReference(rawIdentity.logo, resolvedMedia)
+				: typedSettings.logo,
+			url: rawIdentity.url || typedSettings.url,
+			email: rawIdentity.email,
+			telephone: rawIdentity.telephone,
+			address: rawIdentity.address,
+			areaServed: rawIdentity.areaServed,
+			foundingDate: rawIdentity.foundingDate,
+			identifiers: rawIdentity.identifiers,
+			policies: rawIdentity.policies,
+			jobTitle: rawIdentity.jobTitle,
+			bylineId: rawIdentity.bylineId,
+			links: normalizedLinks,
+		};
+		typedSettings.social = profileLinksToLegacySocial(normalizedLinks);
+		typedSettings.socialLinks = profileLinksToSocialLinks(normalizedLinks);
+	} else if (typedSettings.socialLinks && Array.isArray(typedSettings.socialLinks)) {
+		const pLinks = socialLinksToProfileLinks(normalizeSocialLinks(typedSettings.socialLinks));
+		typedSettings.identity = {
+			type: "Organization",
+			name: typedSettings.title,
+			logo: typedSettings.logo,
+			url: typedSettings.url,
+			links: pLinks,
+		};
+		typedSettings.social = profileLinksToLegacySocial(pLinks);
+		typedSettings.socialLinks = profileLinksToSocialLinks(pLinks);
+	} else {
+		// Synthesize identity from legacy social and site metadata
+		const legacyLinks = legacySocialToProfileLinks(
+			typedSettings.social as Record<string, unknown> | undefined,
+		);
+		typedSettings.identity = {
+			type: "Organization",
+			name: typedSettings.title,
+			logo: typedSettings.logo,
+			url: typedSettings.url,
+			links: legacyLinks,
+		};
+		typedSettings.socialLinks = profileLinksToSocialLinks(legacyLinks);
+	}
+
 	return { data: typedSettings, version };
+}
+
+/**
+ * Resolves the site publisher identity (Organization or Person) with profile links
+ * and media references resolved. Returns synthesized identity when site:identity is absent.
+ */
+export async function getSiteIdentity(): Promise<SiteIdentity> {
+	const settings = await getSiteSettings();
+	return (
+		settings.identity ?? {
+			type: "Organization",
+			name: settings.title,
+			logo: settings.logo,
+			url: settings.url,
+			links: [],
+		}
+	);
+}
+
+/**
+ * Resolves site identity with an explicit DB handle.
+ * @internal Used by admin routes and migration tasks.
+ */
+export async function getSiteIdentityWithDb(
+	db: Kysely<Database>,
+	storage: Storage | null = null,
+): Promise<SiteIdentity> {
+	const settings = await getSiteSettingsWithDb(db, storage);
+	return (
+		settings.identity ?? {
+			type: "Organization",
+			name: settings.title,
+			logo: settings.logo,
+			url: settings.url,
+			links: [],
+		}
+	);
 }
 
 /**
@@ -505,9 +900,52 @@ export async function setSiteSettings(
 
 	for (const [key, value] of Object.entries(settings)) {
 		if (value === undefined) continue;
-		if (value === null) deletions.push(`${SETTINGS_PREFIX}${key}`);
-		else if (NESTED_SETTING_KEYS.has(key) && isRecord(value)) nestedPatches.push([key, value]);
-		else updates[`${SETTINGS_PREFIX}${key}`] = value;
+		if (value === null) {
+			deletions.push(`${SETTINGS_PREFIX}${key}`);
+			if (key === "identity") {
+				deletions.push(`${SETTINGS_PREFIX}social`);
+				deletions.push(`${SETTINGS_PREFIX}socialLinks`);
+			} else if (key === "socialLinks") {
+				deletions.push(`${SETTINGS_PREFIX}social`);
+			}
+		} else if (key === "identity" && isRecord(value)) {
+			const idInput = value as SiteIdentityInput;
+			const normalizedLinks = normalizeProfileLinks(idInput.links);
+			const cleanIdentity: SiteIdentity = {
+				type: idInput.type === "Person" ? "Person" : "Organization",
+				...(idInput.name ? { name: idInput.name.trim() } : {}),
+				...(idInput.alternateName ? { alternateName: idInput.alternateName.trim() } : {}),
+				...(idInput.description ? { description: idInput.description.trim() } : {}),
+				...(idInput.logo ? { logo: idInput.logo } : {}),
+				...(idInput.url ? { url: idInput.url.trim() } : {}),
+				...(idInput.email ? { email: idInput.email.trim() } : {}),
+				...(idInput.telephone ? { telephone: idInput.telephone.trim() } : {}),
+				...(idInput.address ? { address: idInput.address } : {}),
+				...(idInput.areaServed ? { areaServed: idInput.areaServed } : {}),
+				...(idInput.foundingDate ? { foundingDate: idInput.foundingDate.trim() } : {}),
+				...(idInput.identifiers ? { identifiers: idInput.identifiers } : {}),
+				...(idInput.policies ? { policies: idInput.policies } : {}),
+				...(idInput.jobTitle ? { jobTitle: idInput.jobTitle.trim() } : {}),
+				...(idInput.bylineId ? { bylineId: idInput.bylineId.trim() } : {}),
+				links: normalizedLinks,
+			};
+			updates[`${SETTINGS_PREFIX}identity`] = cleanIdentity;
+			updates[`${SETTINGS_PREFIX}social`] = profileLinksToLegacySocial(normalizedLinks);
+			updates[`${SETTINGS_PREFIX}socialLinks`] = profileLinksToSocialLinks(normalizedLinks);
+		} else if (key === "socialLinks" && Array.isArray(value)) {
+			const normalizedLinks = normalizeSocialLinks(value);
+			updates[`${SETTINGS_PREFIX}socialLinks`] = normalizedLinks;
+			updates[`${SETTINGS_PREFIX}social`] = socialLinksToLegacySocial(normalizedLinks);
+			const pLinks = socialLinksToProfileLinks(normalizedLinks);
+			updates[`${SETTINGS_PREFIX}identity`] = {
+				type: "Organization",
+				links: pLinks,
+			};
+		} else if (NESTED_SETTING_KEYS.has(key) && isRecord(value)) {
+			nestedPatches.push([key, value]);
+		} else {
+			updates[`${SETTINGS_PREFIX}${key}`] = value;
+		}
 	}
 
 	if (Object.keys(updates).length === 0 && deletions.length === 0 && nestedPatches.length === 0) {
@@ -522,13 +960,51 @@ export async function setSiteSettings(
 
 			for (const [key, patch] of nestedPatches) {
 				const optionName = `${SETTINGS_PREFIX}${key}`;
+				if (key === "social") {
+					if (settings.identity !== undefined || settings.socialLinks !== undefined) {
+						// identity or socialLinks was provided in the update and is already authoritative
+						continue;
+					}
+					// Someone sent a patch to `social` (e.g. MCP, script, legacy API) without identity.
+					// Non-destructively merge the patch into existing identity links:
+					const currentIdentity = await transactionOptions.get<SiteIdentity>(
+						`${SETTINGS_PREFIX}identity`,
+					);
+					const currentLinksRaw =
+						currentIdentity?.links ??
+						legacySocialToProfileLinks(
+							await transactionOptions.get<Record<string, unknown>>(optionName),
+						);
+					const mergedLinks = mergeLegacySocialPatchIntoIdentityLinks(currentLinksRaw, patch);
+					const nextIdentity: SiteIdentity = {
+						type: currentIdentity?.type ?? "Organization",
+						...(currentIdentity ?? {}),
+						links: mergedLinks,
+					};
+					await transactionOptions.set(`${SETTINGS_PREFIX}identity`, nextIdentity);
+					await transactionOptions.set(
+						`${SETTINGS_PREFIX}socialLinks`,
+						profileLinksToSocialLinks(mergedLinks),
+					);
+					const syncedSocial = profileLinksToLegacySocial(mergedLinks);
+					if (Object.keys(syncedSocial).length === 0) {
+						await transactionOptions.delete(optionName);
+					} else {
+						await transactionOptions.set(optionName, syncedSocial);
+					}
+					continue;
+				}
+
 				const next = { ...(await transactionOptions.get<Record<string, unknown>>(optionName)) };
 				for (const [field, fieldValue] of Object.entries(patch)) {
 					if (fieldValue === null) delete next[field];
 					else if (fieldValue !== undefined) next[field] = fieldValue;
 				}
-				if (Object.keys(next).length === 0) await transactionOptions.delete(optionName);
-				else await transactionOptions.set(optionName, next);
+				if (Object.keys(next).length === 0) {
+					await transactionOptions.delete(optionName);
+				} else {
+					await transactionOptions.set(optionName, next);
+				}
 			}
 
 			// A running export detects writes to tables without updated_at via
