@@ -15,11 +15,13 @@
  */
 
 import type { ContentSeo } from "../database/repositories/types.js";
+import { resolveProfileUrl } from "../identity/index.js";
 import type { PageMetadataContribution, PublicPageContext } from "../plugins/types.js";
 import { buildSeoImageUrl, resolveSeoCanonicalUrl } from "../seo/media-url.js";
 import { getSiteSettings } from "../settings/index.js";
-import type { SeoSettings } from "../settings/types.js";
+import type { ProfileLink, SeoSettings, SiteIdentity, SocialLink } from "../settings/types.js";
 import { buildBlogPostingJsonLd, buildWebSiteJsonLd } from "./jsonld.js";
+import type { CorePageMetadataContribution } from "./metadata.js";
 import { peekSeoPanel } from "./seo-panel.js";
 
 /**
@@ -35,8 +37,9 @@ import { peekSeoPanel } from "./seo-panel.js";
 export function generateBaseSeoContributions(
 	page: PublicPageContext,
 	defaultOgImage?: string | null,
-): PageMetadataContribution[] {
-	const contributions: PageMetadataContribution[] = [];
+	socialLinks?: Array<ProfileLink | SocialLink>,
+): CorePageMetadataContribution[] {
+	const contributions: CorePageMetadataContribution[] = [];
 
 	const description = page.description;
 	const ogTitle = page.seo?.ogTitle ?? page.pageTitle ?? page.title;
@@ -140,15 +143,22 @@ export function generateBaseSeoContributions(
 	// -- JSON-LD --
 
 	if (page.pageType === "article") {
-		const blogPosting = buildBlogPostingJsonLd(page, defaultOgImage ?? null);
+		const blogPosting = buildBlogPostingJsonLd(page, defaultOgImage ?? null, socialLinks);
 		if (blogPosting) {
 			contributions.push({ kind: "jsonld", id: "primary", graph: blogPosting });
 		}
 	} else if (siteName) {
-		const webSite = buildWebSiteJsonLd(page);
+		const webSite = buildWebSiteJsonLd(page, socialLinks);
 		if (webSite) {
 			contributions.push({ kind: "jsonld", id: "primary", graph: webSite });
 		}
+	}
+
+	// -- Author archive profile links --
+
+	const authorContributions = generateAuthorSocialContributions(page);
+	if (authorContributions.length > 0) {
+		contributions.push(...authorContributions);
 	}
 
 	return contributions;
@@ -254,6 +264,134 @@ export function generateSiteSeoContributions(
 			name: "msvalidate.01",
 			content: seoSettings.bingVerification,
 		});
+	}
+
+	return contributions;
+}
+
+/**
+ * Generate site-level social metadata contributions from SiteIdentity or SiteSettings.socialLinks.
+ *
+ * Emits `<link rel="me" href="...">` for configured profile links that have
+ * identity verification enabled (`relMe: true`) and resolve to an https URL
+ * via `resolveProfileUrl`.
+ * When `site:identity` is not set, falls back to `settings.socialLinks`.
+ */
+export function generateSiteSocialContributions(
+	identityOrSocialLinks?: SiteIdentity | SocialLink[] | null,
+	fallbackSocialLinks?: SocialLink[] | null,
+): CorePageMetadataContribution[] {
+	const contributions: CorePageMetadataContribution[] = [];
+
+	let identity: SiteIdentity | undefined;
+	let socialLinks: SocialLink[] | undefined;
+
+	if (Array.isArray(identityOrSocialLinks)) {
+		socialLinks = identityOrSocialLinks;
+	} else if (identityOrSocialLinks && typeof identityOrSocialLinks === "object") {
+		identity = identityOrSocialLinks;
+		socialLinks = fallbackSocialLinks ?? undefined;
+	} else if (Array.isArray(fallbackSocialLinks)) {
+		socialLinks = fallbackSocialLinks;
+	}
+
+	if (identity?.links && Array.isArray(identity.links)) {
+		for (const link of identity.links) {
+			if (link && link.relMe === true && typeof link.value === "string") {
+				const resolved = resolveProfileUrl(link.platform ?? "custom", link.value);
+				if (resolved && /^https:\/\//i.test(resolved)) {
+					contributions.push({
+						kind: "link",
+						rel: "me",
+						href: resolved,
+					});
+				}
+			}
+		}
+		return contributions;
+	}
+
+	if (socialLinks && Array.isArray(socialLinks)) {
+		for (const link of socialLinks) {
+			if (
+				link.relMe === true &&
+				typeof link.url === "string" &&
+				/^https:\/\//i.test(link.url.trim())
+			) {
+				contributions.push({
+					kind: "link",
+					rel: "me",
+					href: link.url.trim(),
+				});
+			}
+		}
+	}
+
+	return contributions;
+}
+
+/**
+ * Generate author-level social metadata contributions from author or byline profile links.
+ *
+ * For author archive pages, emits `<link rel="me" href="...">` for the author's
+ * verified byline links (where `link.relMe === true` and the value resolves to
+ * an https URL via `resolveProfileUrl`).
+ */
+export function generateAuthorSocialContributions(
+	authorOrByline?: unknown,
+): CorePageMetadataContribution[] {
+	const contributions: CorePageMetadataContribution[] = [];
+	if (!authorOrByline || typeof authorOrByline !== "object") {
+		return contributions;
+	}
+
+	const raw = authorOrByline as Record<string, unknown>;
+	const candidates: unknown[] = [];
+
+	if (Array.isArray(raw.profileLinks)) {
+		candidates.push(raw);
+	}
+	if (Array.isArray(raw.author)) {
+		candidates.push(...raw.author);
+	} else if (raw.author && typeof raw.author === "object") {
+		candidates.push(raw.author);
+	}
+	if (Array.isArray(raw.byline)) {
+		candidates.push(...raw.byline);
+	} else if (raw.byline && typeof raw.byline === "object") {
+		candidates.push(raw.byline);
+	}
+
+	const seenUrls = new Set<string>();
+
+	for (const candidate of candidates) {
+		const c = candidate as {
+			profileLinks?: ProfileLink[];
+			byline?: { profileLinks?: ProfileLink[] };
+		};
+		const links = Array.isArray(c.profileLinks)
+			? c.profileLinks
+			: Array.isArray(c.byline?.profileLinks)
+				? c.byline.profileLinks
+				: [];
+
+		for (const link of links) {
+			if (link && link.relMe === true) {
+				const rawVal =
+					typeof link.value === "string" ? link.value : (link as unknown as { url?: string }).url;
+				if (typeof rawVal === "string" && rawVal.trim()) {
+					const resolved = resolveProfileUrl(link.platform ?? "custom", rawVal);
+					if (resolved && /^https:\/\//i.test(resolved) && !seenUrls.has(resolved)) {
+						seenUrls.add(resolved);
+						contributions.push({
+							kind: "link",
+							rel: "me",
+							href: resolved,
+						});
+					}
+				}
+			}
+		}
 	}
 
 	return contributions;

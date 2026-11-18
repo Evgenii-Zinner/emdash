@@ -13,11 +13,15 @@
 import { describe, it, expect } from "vitest";
 
 import type { ContentSeo } from "../../../src/database/repositories/types.js";
+import { createPublicPageContext } from "../../../src/page/context.js";
 import { buildBlogPostingJsonLd } from "../../../src/page/jsonld.js";
+import { resolvePageMetadata } from "../../../src/page/metadata.js";
 import {
 	applySeoPanelToPageContext,
+	generateAuthorSocialContributions,
 	generateBaseSeoContributions,
 	generateSiteSeoContributions,
+	generateSiteSocialContributions,
 } from "../../../src/page/seo-contributions.js";
 import { peekSeoPanel, primeSeoPanel } from "../../../src/page/seo-panel.js";
 import type { PublicPageContext } from "../../../src/plugins/types.js";
@@ -93,6 +97,160 @@ describe("generateSiteSeoContributions", () => {
 		});
 
 		expect(result).toEqual([]);
+	});
+});
+
+describe("generateSiteSocialContributions", () => {
+	it("returns empty array when neither identity nor socialLinks provided", () => {
+		expect(generateSiteSocialContributions(undefined)).toEqual([]);
+		expect(generateSiteSocialContributions(null)).toEqual([]);
+	});
+
+	it('emits rel="me" links from site:identity.links for verified links', () => {
+		const identity = {
+			type: "Organization" as const,
+			name: "Test Org",
+			links: [
+				{
+					id: "gh",
+					platform: "github",
+					value: "emdash-cms",
+					relMe: true,
+					sameAs: true,
+				},
+				{
+					id: "masto",
+					platform: "mastodon",
+					value: "https://mastodon.social/@emdash",
+					relMe: true,
+					sameAs: true,
+				},
+				{
+					id: "tw",
+					platform: "twitter",
+					value: "@emdash",
+					relMe: false,
+					sameAs: true,
+				},
+				{
+					id: "insecure",
+					platform: "custom",
+					value: "http://example.com/insecure",
+					relMe: true,
+					sameAs: true,
+				},
+			],
+		};
+
+		const result = generateSiteSocialContributions(identity);
+
+		expect(result).toEqual([
+			{ kind: "link", rel: "me", href: "https://github.com/emdash-cms" },
+			{ kind: "link", rel: "me", href: "https://mastodon.social/@emdash" },
+		]);
+	});
+
+	it("falls back to settings.socialLinks when site:identity is not set", () => {
+		const socialLinks = [
+			{
+				id: "gh",
+				platform: "github",
+				label: "GitHub",
+				url: "https://github.com/emdash-cms",
+				relMe: true,
+			},
+			{
+				id: "unverified",
+				label: "Other",
+				url: "https://example.com/other",
+				relMe: false,
+			},
+		];
+
+		const result = generateSiteSocialContributions(undefined, socialLinks);
+
+		expect(result).toEqual([{ kind: "link", rel: "me", href: "https://github.com/emdash-cms" }]);
+	});
+
+	it("does not fall back to socialLinks when site:identity is explicitly set with empty links", () => {
+		const identity = {
+			type: "Organization" as const,
+			links: [],
+		};
+		const fallbackSocial = [
+			{
+				id: "gh",
+				url: "https://github.com/emdash-cms",
+				relMe: true,
+			},
+		];
+
+		const result = generateSiteSocialContributions(identity, fallbackSocial);
+		expect(result).toEqual([]);
+	});
+});
+
+describe("generateAuthorSocialContributions", () => {
+	it("returns empty array when author/byline is missing or has no profileLinks", () => {
+		expect(generateAuthorSocialContributions(undefined)).toEqual([]);
+		expect(generateAuthorSocialContributions(null)).toEqual([]);
+		expect(generateAuthorSocialContributions({})).toEqual([]);
+		expect(generateAuthorSocialContributions({ author: null })).toEqual([]);
+	});
+
+	it('emits rel="me" links for verified author byline links', () => {
+		const author = {
+			displayName: "Jane Doe",
+			profileLinks: [
+				{
+					id: "gh",
+					platform: "github",
+					value: "janedoe",
+					relMe: true,
+					sameAs: true,
+				},
+				{
+					id: "unverified",
+					platform: "twitter",
+					value: "janedoe",
+					relMe: false,
+					sameAs: true,
+				},
+				{
+					id: "http-only",
+					platform: "custom",
+					value: "http://janedoe.com",
+					relMe: true,
+					sameAs: true,
+				},
+			],
+		};
+
+		const result = generateAuthorSocialContributions({ author });
+
+		expect(result).toEqual([{ kind: "link", rel: "me", href: "https://github.com/janedoe" }]);
+	});
+
+	it("supports byline directly or nested in author", () => {
+		const byline = {
+			displayName: "John Smith",
+			profileLinks: [
+				{
+					id: "bsky",
+					platform: "bluesky",
+					value: "johnsmith.bsky.social",
+					relMe: true,
+					sameAs: true,
+				},
+			],
+		};
+
+		expect(generateAuthorSocialContributions({ byline })).toEqual([
+			{ kind: "link", rel: "me", href: "https://bsky.app/profile/johnsmith.bsky.social" },
+		]);
+		expect(generateAuthorSocialContributions(byline)).toEqual([
+			{ kind: "link", rel: "me", href: "https://bsky.app/profile/johnsmith.bsky.social" },
+		]);
 	});
 });
 
@@ -320,5 +478,170 @@ describe("SEO panel request cache", () => {
 	it("returns null outside a request context instead of throwing", async () => {
 		primeSeoPanel("posts", "01NOCTX", panelSeo);
 		expect(await peekSeoPanel("posts", "01NOCTX")).toBeNull();
+	});
+});
+
+describe("buildBlogPostingJsonLd", () => {
+	it("includes single author Person and publisher sameAs", () => {
+		const page = {
+			pageType: "article" as const,
+			canonical: "https://example.com/posts/test",
+			title: "Test Post",
+			siteName: "My Site",
+			articleMeta: {
+				author: "Alice Smith",
+				publishedTime: "2026-11-09T00:00:00Z",
+			},
+		} as PublicPageContext;
+
+		const socialLinks = [
+			{
+				id: "gh",
+				platform: "github",
+				label: "GitHub",
+				url: "https://github.com/mysite",
+				relMe: true,
+			},
+		];
+
+		const result = buildBlogPostingJsonLd(page, null, socialLinks);
+
+		expect(result).toMatchObject({
+			"@context": "https://schema.org",
+			"@type": "BlogPosting",
+			author: {
+				"@type": "Person",
+				name: "Alice Smith",
+			},
+			publisher: {
+				"@type": "Organization",
+				name: "My Site",
+				sameAs: ["https://github.com/mysite"],
+			},
+		});
+	});
+
+	it("supports multiple comma-separated authors as Person array", () => {
+		const page = {
+			pageType: "article" as const,
+			canonical: "https://example.com/posts/test",
+			title: "Test Post",
+			articleMeta: {
+				author: "Alice Smith, Bob Jones",
+			},
+		} as PublicPageContext;
+
+		const result = buildBlogPostingJsonLd(page);
+
+		expect(result?.author).toEqual([
+			{ "@type": "Person", name: "Alice Smith" },
+			{ "@type": "Person", name: "Bob Jones" },
+		]);
+	});
+
+	it("populates author sameAs from bylines profileLinks in BlogPosting JSON-LD", () => {
+		const page = {
+			pageType: "article" as const,
+			canonical: "https://example.com/posts/test",
+			title: "Test Post",
+			siteName: "My Site",
+			byline: [
+				{
+					byline: {
+						displayName: "Alice Smith",
+						profileLinks: [
+							{ platform: "github", value: "alice", sameAs: true },
+							{ platform: "telegram", value: "alice_tg", sameAs: true },
+							{ platform: "wechat", value: "wxid_alice", sameAs: false },
+							{ platform: "twitter", value: "alice_tw", sameAs: false },
+						],
+					},
+					roleLabel: "Author",
+				},
+			],
+		} as unknown as PublicPageContext;
+
+		const result = buildBlogPostingJsonLd(page);
+
+		expect(result?.author).toEqual({
+			"@type": "Person",
+			name: "Alice Smith",
+			sameAs: ["https://github.com/alice", "https://t.me/alice_tg"],
+		});
+	});
+});
+
+describe("resolvePageMetadata rel='me' isolation", () => {
+	it("keeps rel='me' distinct from rel='author' with the same href and deduplicates duplicate rel='me'", () => {
+		const resolved = resolvePageMetadata([
+			{ kind: "link", rel: "author", href: "https://mastodon.social/@alice" },
+			{ kind: "link", rel: "me", href: "https://mastodon.social/@alice" },
+			{ kind: "link", rel: "me", href: "https://mastodon.social/@alice" },
+		]);
+
+		expect(resolved.links).toEqual([
+			{ rel: "author", href: "https://mastodon.social/@alice" },
+			{ rel: "me", href: "https://mastodon.social/@alice" },
+		]);
+	});
+});
+
+describe("createPublicPageContext byline sanitization", () => {
+	it("strips userId, isGuest, and customFields from author and byline", () => {
+		const ctx = createPublicPageContext({
+			kind: "content",
+			url: "https://example.com/posts/test",
+			author: {
+				id: "b1",
+				slug: "alice",
+				displayName: "Alice",
+				jobTitle: "Editor",
+				profileLinks: [{ id: "gh", platform: "github", value: "alice", sameAs: true, relMe: true }],
+				userId: "user_secret_123",
+				isGuest: false,
+				customFields: { secret: "x" },
+			} as never,
+			byline: [
+				{
+					byline: {
+						id: "b1",
+						slug: "alice",
+						displayName: "Alice",
+						jobTitle: "Editor",
+						profileLinks: [
+							{ id: "gh", platform: "github", value: "alice", sameAs: true, relMe: true },
+						],
+						userId: "user_secret_123",
+						isGuest: false,
+						customFields: { secret: "x" },
+					},
+					roleLabel: "Author",
+					sortOrder: 0,
+				} as never,
+			],
+		});
+
+		expect(ctx.author).toEqual({
+			id: "b1",
+			slug: "alice",
+			displayName: "Alice",
+			jobTitle: "Editor",
+			profileLinks: [{ id: "gh", platform: "github", value: "alice", sameAs: true, relMe: true }],
+		});
+		expect(ctx.byline).toEqual([
+			{
+				byline: {
+					id: "b1",
+					slug: "alice",
+					displayName: "Alice",
+					jobTitle: "Editor",
+					profileLinks: [
+						{ id: "gh", platform: "github", value: "alice", sameAs: true, relMe: true },
+					],
+				},
+				roleLabel: "Author",
+				sortOrder: 0,
+			},
+		]);
 	});
 });

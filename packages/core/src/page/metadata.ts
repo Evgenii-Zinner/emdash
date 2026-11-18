@@ -9,11 +9,17 @@ import type { PageMetadataContribution, PageMetadataLinkRel } from "../plugins/t
 
 // ── Resolved output ─────────────────────────────────────────────
 
+export type CorePageMetadataLinkRel = PageMetadataLinkRel | "me";
+
+export type CorePageMetadataContribution =
+	| PageMetadataContribution
+	| { kind: "link"; rel: "me"; href: string; key?: string };
+
 export interface ResolvedPageMetadata {
 	meta: Array<{ name: string; content: string }>;
 	properties: Array<{ property: string; content: string }>;
 	links: Array<{
-		rel: PageMetadataLinkRel;
+		rel: CorePageMetadataLinkRel;
 		href: string;
 		hreflang?: string;
 	}>;
@@ -114,7 +120,7 @@ export async function registerJsonLdCspHashes(
  * First contribution wins for any given dedupe key.
  */
 export function resolvePageMetadata(
-	contributions: PageMetadataContribution[],
+	contributions: CorePageMetadataContribution[],
 ): ResolvedPageMetadata {
 	const result: ResolvedPageMetadata = {
 		meta: [],
@@ -156,18 +162,19 @@ export function resolvePageMetadata(
 					}
 					continue;
 				}
+				const hreflang = "hreflang" in c ? c.hreflang : undefined;
 				if (c.rel === "canonical") {
 					if (seenLinks.has("canonical")) continue;
 					seenLinks.add("canonical");
 				} else {
-					const dedupeKey = c.key ?? c.hreflang ?? c.href;
+					const dedupeKey = c.key ?? (c.rel === "me" ? `me:${c.href}` : (hreflang ?? c.href));
 					if (seenLinks.has(dedupeKey)) continue;
 					seenLinks.add(dedupeKey);
 				}
 				result.links.push({
 					rel: c.rel,
 					href: c.href,
-					...(c.hreflang && { hreflang: c.hreflang }),
+					...(hreflang && { hreflang }),
 				});
 				break;
 			}

@@ -31,6 +31,7 @@ import {
 	registerJsonLdCspHashes,
 	resolvePageMetadata,
 	renderPageMetadata,
+	type CorePageMetadataContribution,
 	type ResolvedPageMetadata,
 } from "../page/metadata.js";
 import { renderFragments } from "../page/fragments.js";
@@ -38,6 +39,7 @@ import JsonLdScript from "./JsonLdScript.astro";
 import {
 	generateBaseSeoContributions,
 	generateSiteSeoContributions,
+	generateSiteSocialContributions,
 	resolveSeoPanelPage,
 } from "../page/seo-contributions.js";
 import { renderSiteIdentity } from "../page/site-identity.js";
@@ -100,9 +102,10 @@ if (runtime) {
 		siteSettings.url,
 		resolvedPage,
 	);
-	const baseContributions: PageMetadataContribution[] = generateBaseSeoContributions(
+	const baseContributions: CorePageMetadataContribution[] = generateBaseSeoContributions(
 		resolvedPage,
 		defaultOgImage,
+		siteSettings.identity?.links ?? siteSettings.socialLinks,
 	);
 
 	// hreflang alternates for translated content entries (#1690). Only
@@ -125,13 +128,18 @@ if (runtime) {
 	}
 
 	const siteContributions = generateSiteSeoContributions(siteSettings.seo);
+	const socialContributions = generateSiteSocialContributions(
+		siteSettings.identity,
+		siteSettings.socialLinks,
+	);
 	const stagingContributions: PageMetadataContribution[] = siteSettings.staging
 		? [{ kind: "meta", name: "robots", content: "noindex, nofollow" }]
 		: [];
-	const allContributions = [
+	const allContributions: CorePageMetadataContribution[] = [
 		...stagingContributions,
 		...pluginContributions,
 		...siteContributions,
+		...socialContributions,
 		...baseContributions,
 		...hreflangContributions,
 	];
@@ -142,7 +150,7 @@ if (runtime) {
 	fragmentsHtml = renderFragments(fragments, "head");
 } else {
 	// No runtime (EmDash not initialized) — still render base SEO
-	const baseContributions: PageMetadataContribution[] = generateBaseSeoContributions(page);
+	const baseContributions: CorePageMetadataContribution[] = generateBaseSeoContributions(page);
 	const resolved = resolvePageMetadata(baseContributions);
 	jsonLdScripts = resolved.jsonld;
 	metadataHtml = renderPageMetadata(resolved, { includeJsonLd: false });
